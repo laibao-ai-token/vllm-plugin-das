@@ -90,7 +90,12 @@ class HcuCTHTPrepareAndFinalize(DeepEPHTPrepareAndFinalize):
             x, scale, meta, ids, weights = receiver()
             if isinstance(meta, FixedHTInt8ExpertTokens):
                 return x, scale, meta, ids, weights
-            q, scale = _quantize_ht_rows(x)
+            if isinstance(meta, FixedHTExpertTokens):
+                from .ct_w4a8_ht_quant_triton import quantize_fixed_ht_rows
+
+                q, scale = quantize_fixed_ht_rows(x, ids)
+            else:
+                q, scale = _quantize_ht_rows(x)
             _check_ht_quantized(q, scale, tuple(x.shape), x.device)
             return q, scale, meta, ids, weights
         return receive
@@ -160,9 +165,7 @@ class HcuCTHTPrepareAndFinalize(DeepEPHTPrepareAndFinalize):
             counts = count_expert_num_tokens(local_ids, local_experts, None)
             if sender_int8:
                 return x, scale, FixedHTInt8ExpertTokens(counts, None), local_ids, weights
-            # DeepEP does not initialize the payload in unused receive
-            # rows. Give the per-token quantizer defined input there.
-            x.masked_fill_((local_ids == -1).all(dim=1, keepdim=True), 0)
+            # The owned receive quantizer masks unused payload rows on load.
             return x, None, FixedHTExpertTokens(counts, None), local_ids, weights
 
         return receive
