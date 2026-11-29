@@ -4,6 +4,7 @@ from __future__ import annotations
 from contextlib import contextmanager
 from contextvars import ContextVar
 import torch
+from vllm.forward_context import get_forward_context
 from vllm.model_executor.layers.fused_moe import modular_kernel as mk
 from vllm.model_executor.layers.fused_moe.prepare_finalize.deepep_ht import DeepEPHTPrepareAndFinalize
 from vllm.model_executor.layers.fused_moe.prepare_finalize.deepep_ll import DeepEPLLPrepareAndFinalize
@@ -18,14 +19,19 @@ from vllm.v1.worker.ubatching import dbo_current_ubatch_id, dbo_enabled
 _fixed_ht_batch_capacity: ContextVar[int | None] = ContextVar(
     "w4a8_fixed_ht_batch_capacity", default=None,
 )
+_fixed_ht_replay: ContextVar[tuple[object | None, int]] = ContextVar(
+    "w4a8_fixed_ht_replay", default=(None, 1),
+)
 
 
 @contextmanager
-def fixed_ht_batch_capacity(capacity):
+def fixed_ht_batch_capacity(capacity, replay_layers=None, replay_copies=1):
     token = _fixed_ht_batch_capacity.set(capacity)
+    replay_token = _fixed_ht_replay.set((replay_layers, replay_copies))
     try:
         yield
     finally:
+        _fixed_ht_replay.reset(replay_token)
         _fixed_ht_batch_capacity.reset(token)
 
 
@@ -75,6 +81,17 @@ class HcuCTHTPrepareAndFinalize(DeepEPHTPrepareAndFinalize):
         if defer_input_quant:
             raise ValueError('HCU CT experts consume quantized inputs')
         batch_capacity = _fixed_ht_batch_capacity.get()
+        if self.fixed_receive_tokens is not None and batch_capacity is not None:
+            replay_layers, copies = _fixed_ht_replay.get()
+            replay_batch = getattr(replay_layers, "replay_batch", None)
+            kept = getattr(replay_batch, "num_padded", None)
+            if (type(kept) is int and kept > 0
+                    and get_forward_context().attn_metadata
+                    is replay_batch.forward_context.attn_metadata):
+                # Core publishes the same global kept count on every PCP rank.
+                # Its padding rows carry route IDs of -1; unsharded decodes
+                # conservatively retain a copy for every dispatcher.
+                batch_capacity = min(batch_capacity, kept * copies)
         if self.fixed_receive_tokens is None or batch_capacity is None:
             receiver = super().prepare_async(a1, topk_weights, topk_ids, num_experts,
                 expert_map, apply_router_weight_on_input, quant_config, defer_input_quant=True)

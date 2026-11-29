@@ -133,12 +133,17 @@ class W4A8PcpProfileRunner(GPUModelRunner):
                 and kwargs.get("skip_attn_for_dummy_run")
                 and isinstance(manager, W4A8ProfilePCPManager))
         capacity = self._fixed_ht_capacity(scheduler_output, profile_target, kwargs)
+        replay_layers, replay_copies = None, 1
+        if capacity is not None and not kwargs.get("dummy_run") and not kwargs.get("is_profile"):
+            replay_layers = getattr(getattr(self, "model_state", None), "decoder_replay_layers", None)
+            if manager is not None and not manager.shard_decode_requests:
+                replay_copies = manager.pcp_world_size
         if not profile_target:
-            with fixed_ht_batch_capacity(capacity):
+            with fixed_ht_batch_capacity(capacity, replay_layers, replay_copies):
                 return super().execute_model(scheduler_output, *args, **kwargs)
         manager.profile_target = True
         try:
-            with fixed_ht_batch_capacity(capacity):
+            with fixed_ht_batch_capacity(capacity, replay_layers, replay_copies):
                 result = super().execute_model(scheduler_output, *args, **kwargs)
             state = self.execute_model_state
             original = manager.profile_batch
