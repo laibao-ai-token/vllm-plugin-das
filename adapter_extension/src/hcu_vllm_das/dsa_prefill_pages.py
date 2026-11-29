@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Host page plans and receive-slot validity for a fresh LayerSplit prefill."""
+"""Step-local page plans and receive-slot validity for LayerSplit prefill."""
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
@@ -119,6 +119,8 @@ class PrefillPages:
     received: dict[int, str] = field(default_factory=dict)
     swa_replay_by_prefix: dict = field(default_factory=dict)
     replay_layers: object | None = None
+    # Keep metadata alive and own the IDs separately from the transport scratch.
+    live_unions: dict = field(default_factory=dict)
 
     def ids(self, prefix, metadata):
         replay = None if self.replay_layers is None else self.replay_layers.replay_batch

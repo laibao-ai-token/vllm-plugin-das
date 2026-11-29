@@ -330,6 +330,28 @@ def _live_block_ids(metadata: dict, prefix: str, num_blocks: int) -> list[int]:
     block_size = _source_block_sizes.get(prefix)
     if block_size is None:
         raise RuntimeError(f'DSA source block size was not registered: {prefix}')
+    _, _, table, lengths, count = _live_block_inputs(metadata, prefix)
+    if table is None:
+        return []
+    table_cpu = table[:count].detach().cpu()
+    lengths_cpu = lengths[:count].detach().cpu().tolist()
+    selected = set()
+    for row, length in enumerate(lengths_cpu):
+        if not isinstance(length, int) or length < 0:
+            raise RuntimeError(f'DSA sequence length invalid for {prefix}')
+        used = (length + block_size - 1) // block_size
+        if used > table.shape[1]:
+            raise RuntimeError(f'DSA block table is shorter than sequence for {prefix}')
+        for block_id in table_cpu[row, :used].tolist():
+            if not isinstance(block_id, int) or not 0 <= block_id < num_blocks:
+                raise RuntimeError(f'DSA live block ID out of range for {prefix}: {block_id}')
+            if block_id != 0:
+                selected.add(block_id)
+    return sorted(selected)
+
+
+def _live_block_inputs(metadata, prefix):
+    """Resolve the same root table/length extent for extraction and reuse."""
     meta = metadata[prefix]
     table = getattr(meta, 'block_table', None)
     lengths_meta = meta
@@ -345,7 +367,7 @@ def _live_block_ids(metadata: dict, prefix: str, num_blocks: int) -> list[int]:
             and getattr(lengths_meta, 'num_prefills', None) == 0
             and getattr(lengths_meta, 'num_decode_tokens', None) == 0
             and getattr(lengths_meta, 'num_prefill_tokens', None) == 0):
-        return []
+        return meta, lengths_meta, None, None, 0
     if not isinstance(table, torch.Tensor) or not isinstance(lengths, torch.Tensor):
         raise RuntimeError(f'DSA live block table/lengths missing for {prefix}')
     if table.ndim != 2 or lengths.ndim != 1:
@@ -364,21 +386,33 @@ def _live_block_ids(metadata: dict, prefix: str, num_blocks: int) -> list[int]:
         + getattr(lengths_meta, 'num_prefills', -1) != count
     ):
         raise RuntimeError(f'DSA paired indexer request count differs for {prefix}')
-    table_cpu = table[:count].detach().cpu()
-    lengths_cpu = lengths[:count].detach().cpu().tolist()
-    selected = set()
-    for row, length in enumerate(lengths_cpu):
-        if not isinstance(length, int) or length < 0:
-            raise RuntimeError(f'DSA sequence length invalid for {prefix}')
-        used = (length + block_size - 1) // block_size
-        if used > table.shape[1]:
-            raise RuntimeError(f'DSA block table is shorter than sequence for {prefix}')
-        for block_id in table_cpu[row, :used].tolist():
-            if not isinstance(block_id, int) or not 0 <= block_id < num_blocks:
-                raise RuntimeError(f'DSA live block ID out of range for {prefix}: {block_id}')
-            if block_id != 0:
-                selected.add(block_id)
-    return sorted(selected)
+    return meta, lengths_meta, table, lengths, count
+
+
+def _live_union_key(prefill, metadata, prefix, num_blocks):
+    group = prefill.group_by_prefix.get(prefix)
+    if group is None or prefix.endswith('.swa_cache'):
+        return None
+    try:
+        meta, lengths_meta, table, lengths, count = _live_block_inputs(metadata, prefix)
+    except RuntimeError:
+        return None  # The original bitmap path must propagate metadata errors.
+
+    def tensor_key(tensor):
+        if tensor is None:
+            return None
+        try:
+            version = tensor._version
+        except RuntimeError:
+            version = None  # Inference tensors have no version counter.
+        return (tensor, version, tensor.shape, tensor.stride(), tensor.storage_offset())
+
+    # Native attention groups share metadata objects across their prefixes on
+    # every PCP rank, including zero-query placeholders. Group or shape alone
+    # cannot establish that two backend/replay extents select the same pages.
+    return (id(metadata), group, id(meta), id(lengths_meta),
+            tensor_key(table), tensor_key(lengths), count,
+            _source_block_sizes.get(prefix), num_blocks)
 
 
 def _swa_live_block_ids(meta, prefix, num_blocks):
@@ -509,6 +543,14 @@ def broadcast_kv_source_cache(prefix: str, owner_rank: int, local_cache: torch.T
                          byte_offset, byte_stride, page_bytes, wire_offset, capacity)
         prefill.finish_transfer(prefix)
         return local_cache
+    union_key = (None if prefill is None else
+                 _live_union_key(prefill, metadata, prefix, num_blocks))
+    cached_union = None if union_key is None else prefill.live_unions.get(union_key)
+    if cached_union is not None:
+        _broadcast_pages(local_cache, pcp, owner_rank, cached_union[1], num_blocks,
+                         byte_offset, byte_stride, page_bytes, wire_offset, capacity)
+        prefill.finish_transfer(prefix)
+        return local_cache
     bitmap = torch.empty(0, dtype=torch.uint8, device=local_cache.device)
     bitmap.set_(storage, bitmap_offset, (num_blocks,), (1,))
     bitmap.zero_()
@@ -534,6 +576,10 @@ def broadcast_kv_source_cache(prefix: str, owner_rank: int, local_cache: torch.T
         device_ids[:pages].copy_(host_ids)
         _broadcast_pages(local_cache, pcp, owner_rank, device_ids[:pages], num_blocks,
                          byte_offset, byte_stride, page_bytes, wire_offset, capacity)
+    if union_key is not None:
+        prefill.live_unions[union_key] = (metadata, device_ids[:pages].clone())
+    if prefill is not None:
+        prefill.finish_transfer(prefix)
     return local_cache
 
 

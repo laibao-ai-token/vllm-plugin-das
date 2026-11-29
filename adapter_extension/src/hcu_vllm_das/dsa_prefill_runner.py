@@ -103,16 +103,18 @@ class LayerSplitPrefillRunnerMixin:
             main_groups = tuple(group for group in groups if group.sliding_window is None)
             swa_groups = tuple(group for group in groups if group.sliding_window is not None)
             plan = fresh_prefill_page_ids(scheduler_output, main_groups) if groups else None
-            if plan is not None:
+            if groups:
                 by_prefix, group_by_prefix = {}, {}
                 for group in main_groups:
-                    ids = _upload(plan[group.slot], self.device)
+                    ids = _upload(plan[group.slot], self.device) if plan is not None else None
                     for prefix in group.prefixes:
-                        by_prefix[prefix] = ids
+                        if ids is not None:
+                            by_prefix[prefix] = ids
                         group_by_prefix[prefix] = group.slot
                 pages = PrefillPages(by_prefix, group_by_prefix)
-                _add_swa_pages(pages, swa_groups, scheduler_output,
-                               getattr(self, 'model_state', None), self.device)
+                if plan is not None:
+                    _add_swa_pages(pages, swa_groups, scheduler_output,
+                                   getattr(self, 'model_state', None), self.device)
         # The native replay view is rebuilt from the same physical block
         # tables and retains a subset of the original queries. Its global
         # main/index reads use the full plan; SWA uses its narrower read extent.
