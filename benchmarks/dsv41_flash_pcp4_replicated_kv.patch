@@ -1,0 +1,10 @@
+--- a/workspace/ifb/woa_int8/serve_p.sh
++++ b/workspace/ifb/woa_int8/serve_p.sh
+@@ -125,7 +125,6 @@
+     --safetensors-load-strategy=prefetch \
+       --no-enable-prefix-caching \
+     --swa-bounded-replay \
+-    --enable-layer-split \
+     --reasoning-parser deepseek_v41 \
+     "${profiler_args[@]}" \
+     --host 0.0.0.0 \
