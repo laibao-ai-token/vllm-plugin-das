@@ -146,6 +146,24 @@ def make_prepare(moe,descriptor,routing_tables,config=None):
     if backend=='allgather_reducescatter':
         from hcu_vllm_das.dspark_agrs import make_draft_prepare
         return make_draft_prepare(moe,config)
+    if backend == 'deepep_high_throughput' and config is not None:
+        sms = (config.additional_config or {}).get('hcu_dsv41_deepep_ht_num_sms')
+        if sms is not None:
+            if type(sms) is not int or sms <= 0 or sms % 2:
+                raise ValueError('hcu_dsv41_deepep_ht_num_sms must be a positive even integer')
+            from ..dsv41.profile_worker import w4a8_profile_selected
+            if (w4a8_profile_selected(config)
+                    and config.parallel_config.prefill_context_parallel_size == 4):
+                if config.parallel_config.use_ubatching:
+                    raise ValueError('HT communication SM selection requires a single ubatch')
+                from vllm.model_executor.layers.fused_moe.all2all_utils import get_ep_all2all_manager
+                manager = get_ep_all2all_manager()
+                if sms > manager.num_sms:
+                    raise ValueError('HT communication SMs cannot exceed the allocated buffer limit')
+                manager.set_num_sms(sms)
+                from vllm.logger import init_logger
+                init_logger('vllm.hcu_w4a8_deepep').info_once(
+                    'W4A8 PCP4 DeepEP HT num_sms=%d buffer_limit=%d', sms, manager.num_sms)
     shared_ipc = False
     factory_args = {}
     factory_moe = moe
