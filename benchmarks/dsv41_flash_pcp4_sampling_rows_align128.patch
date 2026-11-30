@@ -1,0 +1,11 @@
+--- a/workspace/ifb/woa_int8/serve_p.sh
++++ b/workspace/ifb/woa_int8/serve_p.sh
+@@ -121,7 +121,7 @@
+     --max-model-len 65536 \
+     --enable-chunked-prefill \
+     --engram-config '{"cpu_offload":true,"dp_shared_memory":false,"embedding_across_dp":false,"use_thp":false}' \
+-    --additional-config "{\"hcu_dsv41_w4a8_ht_fixed_capacity\":true,\"hcu_dsv41_skip_single_token_draft_context\":true,\"hcu_static_eplb\":{\"num_redundant_experts\":32,\"static_dispatch_policy\":\"locality_fair\",\"expert_map_path\":\"${expert_map_path}\"}}" \
++    --additional-config "{\"hcu_dsv41_w4a8_ht_fixed_capacity\":true,\"hcu_dsv41_pcp_sample_rows_only\":true,\"hcu_dsv41_skip_single_token_draft_context\":true,\"hcu_static_eplb\":{\"num_redundant_experts\":32,\"static_dispatch_policy\":\"locality_fair\",\"expert_map_path\":\"${expert_map_path}\"}}" \
+     --safetensors-load-strategy=prefetch \
+       --no-enable-prefix-caching \
+     --swa-bounded-replay \

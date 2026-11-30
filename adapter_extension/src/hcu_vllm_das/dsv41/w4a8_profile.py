@@ -83,6 +83,30 @@ def contiguous_workspace_bytes(num_tokens, topk, local_experts, intermediate, hi
 class W4A8ProfilePCPManager(PCPManager):
     profile_target = False
     profile_batch = None
+    sampling_rows_only = False
+
+    def restore_for_sampling(self, hidden_states, aux_hidden_states):
+        if not self.sampling_rows_only or self._hidden_restore_idx is None:
+            return super().restore_for_sampling(hidden_states, aux_hidden_states)
+        batch = self.global_batch
+        indices = batch.logits_indices.to(dtype=torch.long)
+        global_rows = self._hidden_restore_idx.numel()
+        if indices.numel() == 0 or global_rows < 4 * indices.numel():
+            return super().restore_for_sampling(hidden_states, aux_hidden_states)
+        restore = self._hidden_restore_idx.index_select(0, indices)
+        local_rows = hidden_states.shape[0]
+        owners = torch.div(restore, local_rows, rounding_mode="floor")
+        values = hidden_states.index_select(0, restore.remainder(local_rows))
+        values.masked_fill_(owners.ne(self.pcp_rank).view(
+            -1, *([1] * (hidden_states.ndim - 1))), 0)
+        values = get_pcp_group().all_reduce(values)
+        restored = hidden_states.new_empty((global_rows, *hidden_states.shape[1:]))
+        restored.index_copy_(0, indices, values)
+        if aux_hidden_states is not None:
+            aux_hidden_states = [self.restore_hidden_states(x) for x in aux_hidden_states]
+        logger.info_once("PCP sampling-row restore active: global_rows=%d logits=%d",
+                         global_rows, indices.numel())
+        return restored, aux_hidden_states, batch
 
     def prepare_inputs_for_capture_or_profile(self, input_batch):
         batch = super().prepare_inputs_for_capture_or_profile(input_batch)
@@ -140,9 +164,16 @@ class W4A8PcpProfileRunner(GPUModelRunner):
                 replay_copies = manager.pcp_world_size
         if not profile_target:
             skip_context = self._single_token_draft_context_unused(scheduler_output, kwargs)
+            sample_rows = (self.vllm_config.additional_config or {}).get(
+                "hcu_dsv41_pcp_sample_rows_only", False)
+            if type(sample_rows) is not bool:
+                raise ValueError("hcu_dsv41_pcp_sample_rows_only must be boolean")
             with fixed_ht_batch_capacity(capacity, replay_layers, replay_copies):
                 result = super().execute_model(scheduler_output, *args, **kwargs)
             self._single_token_draft_state = self.execute_model_state if skip_context else None
+            self._sampling_rows_state = (self.execute_model_state
+                if sample_rows and not kwargs.get("dummy_run") and not kwargs.get("is_profile")
+                else None)
             return result
         manager.profile_target = True
         try:
@@ -200,6 +231,29 @@ class W4A8PcpProfileRunner(GPUModelRunner):
                 and all(req_id in requests for req_id in scheduler_output.num_scheduled_tokens))
 
     def sample_tokens(self, *args, **kwargs):
+        state = getattr(self, "_sampling_rows_state", None)
+        self._sampling_rows_state = None
+        if state is None or state is not self.execute_model_state:
+            return self._sample_tokens_with_draft_context(*args, **kwargs)
+        config = self.vllm_config
+        manager = self.pcp_manager
+        prompts = self.prompt_logprobs_worker
+        if (manager is None or manager.pcp_world_size != 4
+                or config.parallel_config.use_ubatching or self.batch_sharder is not None
+                or config.cache_config.enable_prefix_caching or config.kv_transfer_config is not None
+                or config.aux_output_config.enabled or config.lora_config is not None
+                or getattr(config.speculative_config, "method", None) != "dspark"
+                or prompts is None or np.any(prompts.uses_prompt_logprobs)
+                or prompts.in_progress_prompt_logprobs or prompts.token_id_scores):
+            return self._sample_tokens_with_draft_context(*args, **kwargs)
+        previous = manager.sampling_rows_only
+        manager.sampling_rows_only = True
+        try:
+            return self._sample_tokens_with_draft_context(*args, **kwargs)
+        finally:
+            manager.sampling_rows_only = previous
+
+    def _sample_tokens_with_draft_context(self, *args, **kwargs):
         state = getattr(self, "_single_token_draft_state", None)
         self._single_token_draft_state = None
         if state is None or state is not self.execute_model_state:
@@ -251,7 +305,8 @@ class W4A8PcpProfileRunner(GPUModelRunner):
         # Use fixed dispatch for prefill-sized batches. For small batches,
         # the fixed expert workspace and launches on otherwise empty ranks
         # dominate; keep Core's dynamic receive and empty-rank fast path.
-        if tokens < manager.pcp_world_size * HcuCTContiguousExperts.ALIGNMENT:
+        # Keep admission independent of the expert-row layout alignment.
+        if tokens < manager.pcp_world_size * 256:
             return None
         return routed_token_bound(tokens, requests, self.decode_query_len,
                                   manager.pcp_world_size, manager.shard_decode_requests)
