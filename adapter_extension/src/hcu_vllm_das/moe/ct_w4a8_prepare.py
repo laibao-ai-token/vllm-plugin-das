@@ -70,55 +70,10 @@ def _check_ht_quantized(q, scale, shape, device):
 class HcuCTHTPrepareAndFinalize(DeepEPHTPrepareAndFinalize):
     """DeepEP HT with per-token INT8 quantization and native combine."""
 
-    def __init__(self, *args, fixed_receive_tokens=None, fixed_sender_int8=False,
-                 fuse_combine_gather=False, **kwargs):
+    def __init__(self, *args, fixed_receive_tokens=None, fixed_sender_int8=False, **kwargs):
         super().__init__(*args, **kwargs)
         self.fixed_receive_tokens = fixed_receive_tokens
         self.fixed_sender_int8 = fixed_sender_int8
-        self.fuse_combine_gather = fuse_combine_gather
-        self._pending_gather = None
-        if fuse_combine_gather and (
-                not callable(getattr(self.buffer, "combine_gather", None))
-                or self.buffer.runtime.get_num_rdma_ranks() != 1):
-            raise ValueError("Fixed HT combine_gather requires the native intranode API")
-
-    def defer_combine_gather(self, data, inverse, topk_ids, weights):
-        if self._pending_gather is not None:
-            raise RuntimeError("Fixed HT gather packet was not consumed")
-        # Invalid routes never read an unspecified scatter inverse entry.
-        inverse = inverse.masked_fill(topk_ids.lt(0), 0)
-        self._pending_gather = [data, inverse, topk_ids.to(torch.int64).contiguous(), weights]
-
-    def _finalize(self, output, fused_expert_output, topk_weights, topk_ids,
-                  apply_router_weight_on_input, weight_and_reduce_impl, do_async):
-        packet = self._pending_gather
-        if packet is None:
-            return super()._finalize(output, fused_expert_output, topk_weights,
-                topk_ids, apply_router_weight_on_input, weight_and_reduce_impl, do_async)
-        self._pending_gather = None
-        if dbo_enabled():
-            raise RuntimeError("Fixed HT combine_gather requires a single ubatch")
-        handle = self.handles[dbo_current_ubatch_id()]
-        if handle is None:
-            raise RuntimeError("Fixed HT gather packet has no dispatch handle")
-        data, inverse, ids, weights = packet
-        combined, _, event = self.buffer.combine_gather(
-            x=data, handle=handle, gather_index=inverse,
-            gather_topk_ids=ids, gather_weights=weights,
-            config=self._get_combine_config(), previous_event=self.buffer.capture(),
-            async_finish=do_async, allocate_on_comm_stream=False)
-
-        def receive():
-            if event.event is not None:
-                event.current_stream_wait()
-            output.copy_(combined, non_blocking=True)
-            # Hold all gather inputs until the main-stream dependency is queued.
-            packet.clear()
-
-        if do_async:
-            return receive
-        receive()
-        return None
 
     def prepare_async(self, a1, topk_weights, topk_ids, num_experts, expert_map,
                       apply_router_weight_on_input, quant_config, defer_input_quant=False):

@@ -192,18 +192,10 @@ def make_prepare(moe,descriptor,routing_tables,config=None):
         if needs_isolated_ht_buffer(config):
             from vllm.model_executor.layers.fused_moe.all2all_utils import get_ep_all2all_manager
             buffer = _isolated_draft_ht_buffer(get_ep_all2all_manager(), moe.hidden_dim)
-        extra = (config.additional_config or {}) if config is not None else {}
-        fused_gather = extra.get("hcu_dsv41_fixed_ht_combine_gather", False)
-        if type(fused_gather) is not bool:
-            raise ValueError("hcu_dsv41_fixed_ht_combine_gather must be boolean")
         prepare = HcuCTHTPrepareAndFinalize(
             buffer, native.num_dispatchers(), native.dp_size,
             native.rank_expert_offset, fixed_receive_tokens=capacity,
             fixed_sender_int8=_fixed_sender_int8(config, capacity, buffer),
-            fuse_combine_gather=(fused_gather and capacity is not None
-                                 and native.num_dispatchers() == 4
-                                 and config.parallel_config.prefill_context_parallel_size == 4
-                                 and config.model_config.enforce_eager),
         )
         from hcu_vllm_das.hy4_ht_int8 import select_prepare
         return select_prepare(prepare, config, moe)
@@ -292,9 +284,8 @@ def _aligned_expert_row_count(counts, alignment):
 
 class HcuCTContiguousExperts(_Experts):
     ALIGNMENT=128
-    def __init__(self,moe,quant,weights,ops,*,gather_prepare=None):
+    def __init__(self,moe,quant,weights,ops):
         super().__init__(moe,quant);self.weights=weights;self.ops=ops
-        self.gather_prepare = gather_prepare
         self._gather = deepgemm_unpermute_and_reduce
         self._clamp_accepts_device_count = _accepts_device_count(ops.clamp_quant)
         from .clamped_int8_admission import admitted
@@ -348,11 +339,8 @@ class HcuCTContiguousExperts(_Experts):
         down=_resize_cache(workspace2,(aligned,k))
         self.ops.gemm_contiguous((mid,ms),(self.weights[1],self.w2_scale),down,indices)
         weights=torch.ones_like(topk_weights) if apply_router_weight_on_input else topk_weights
-        if self.gather_prepare is not None and isinstance(expert_tokens_meta, FixedHTExpertTokens):
-            self.gather_prepare.defer_combine_gather(down, inverse, topk_ids, weights)
-        else:
-            self._gather(a=down,topk_ids=topk_ids,topk_weights=weights,
-                inv_perm=inverse,expert_map=expert_map,output=output)
+        self._gather(a=down,topk_ids=topk_ids,topk_weights=weights,
+            inv_perm=inverse,expert_map=expert_map,output=output)
 
 
 class HcuCTMaskedExperts(_Experts):
@@ -424,5 +412,4 @@ def make_experts(moe,quant,weights,ops,prepare):
     if prepare.activation_format==mk.FusedMoEActivationFormat.BatchedExperts:
         from hcu_vllm_das.hy4_ll_experts import make_ll_experts
         return make_ll_experts(moe,quant,weights,ops,prepare)
-    return HcuCTContiguousExperts(moe,quant,weights,ops,
-        gather_prepare=prepare if getattr(prepare, "fuse_combine_gather", False) else None)
+    return HcuCTContiguousExperts(moe,quant,weights,ops)
