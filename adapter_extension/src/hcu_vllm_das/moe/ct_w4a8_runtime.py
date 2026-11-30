@@ -29,6 +29,9 @@ from .ct_w4a8_prepare import (
 )
 
 
+from .ct_w4a8_pcp_agrs import PackedAGRSTokens, select_prepare as select_packed_agrs
+
+
 def _accepts_device_count(clamp_quant):
     try:
         parameter = inspect.signature(clamp_quant).parameters.get("num_local_tokens_tensor")
@@ -197,6 +200,7 @@ def make_prepare(moe,descriptor,routing_tables,config=None):
             native.rank_expert_offset, fixed_receive_tokens=capacity,
             fixed_sender_int8=_fixed_sender_int8(config, capacity, buffer),
         )
+        prepare = select_packed_agrs(prepare, config, moe)
         from hcu_vllm_das.hy4_ht_int8 import select_prepare
         return select_prepare(prepare, config, moe)
     raise RuntimeError('HCU W4A8 requires a fixed native HT/LL prepare object')
@@ -296,6 +300,10 @@ class HcuCTContiguousExperts(_Experts):
     def finalize_weight_and_reduce_impl(self): return TopKWeightAndReduceNoOP()
     def _aligned_rows(self, tokens, topk, local_experts, metadata):
         if isinstance(metadata, FixedHTExpertTokens):
+            if isinstance(metadata, PackedAGRSTokens):
+                if not 0 < metadata.routed_token_bound <= tokens:
+                    raise RuntimeError("Packed AG/RS routing bound exceeds gathered rows")
+                tokens = metadata.routed_token_bound
             return contiguous_aligned_rows(tokens, topk, local_experts)
         return compute_aligned_M(
             M=tokens, num_topk=topk, local_num_experts=local_experts,
@@ -312,7 +320,7 @@ class HcuCTContiguousExperts(_Experts):
         e,m,n,k,topk=self.moe_problem_size(hidden_states,w1,w2,topk_ids)
         aligned = self._aligned_rows(m, topk, e, expert_tokens_meta)
         if isinstance(expert_tokens_meta, FixedHTExpertTokens):
-            # DeepEP returns local physical IDs after any EPLB remapping.
+            # Fixed transports return local physical IDs after EPLB remapping.
             expert_map = None
         workspace=_resize_cache(workspace13.view(dtype=torch.int8),(aligned,k))
         data,scale,indices,inverse,_=deepgemm_moe_permute(aq=hidden_states,aq_scale=a1q_scale,
