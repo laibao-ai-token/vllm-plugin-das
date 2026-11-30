@@ -2,7 +2,7 @@
 
 由 `workspace/issue/decisions-20261130.tsv` 生成，列出全部 38 条尝试及其在 git 中的落点。
 
-- 分支 `exp/attempts-20261130`（vllm-hcu，从 `f0a4eb8` 起）：8 条保留层 cherry-pick（标题为 `perf(...)`）、29 条 `experiment(Cxx)`（其中 19 条后接 `Revert`）、1 条 B00 基线记录。
+- 分支 `agent/e2e-prefill-20261130`（vllm-hcu，从 `f0a4eb8` 起，快照 tag `agent/e2e-prefill-20261130-snapshot`）：8 条保留层 cherry-pick（标题为 `perf(...)`）、29 条 `experiment(Cxx)`（其中 19 条后接 `Revert`）、1 条 B00 基线记录。
 - `C02` 只存在于 **adapter-das** 仓 `0fe8117`，不在本分支（跨仓，无法放进 vllm-hcu）。
 - 主线 `release_dsv41-flash_20261129_v0330` 只有 8 条保留层（vllm-hcu）+ C02（adapter-das）。
 
