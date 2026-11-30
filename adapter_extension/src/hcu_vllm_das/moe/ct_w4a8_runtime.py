@@ -315,7 +315,7 @@ class HcuCTContiguousExperts(_Experts):
             aq_out=workspace,block_size=k)
         indices=indices.to(dtype=torch.int32).contiguous()
         gateup=_resize_cache(workspace2,(aligned,n))
-        self.ops.gemm_contiguous((data,scale),(self.weights[0],self.w1_scale),gateup,indices, config={"MODE": 1002})
+        self.ops.gemm_contiguous((data,scale),(self.weights[0],self.w1_scale),gateup,indices)
         qout=_resize_cache(workspace13.view(dtype=torch.int8),(aligned,n//2))
         limit=self.quant_config.gemm1_clamp_limit
         if (isinstance(expert_tokens_meta, FixedHTExpertTokens)
@@ -332,7 +332,7 @@ class HcuCTContiguousExperts(_Experts):
         else:
             mid,ms=self.ops.silu_quant(gateup,output=qout,expert_ids=indices)
         down=_resize_cache(workspace2,(aligned,k))
-        self.ops.gemm_contiguous((mid,ms),(self.weights[1],self.w2_scale),down,indices, config={"MODE": 1002})
+        self.ops.gemm_contiguous((mid,ms),(self.weights[1],self.w2_scale),down,indices)
         weights=torch.ones_like(topk_weights) if apply_router_weight_on_input else topk_weights
         self._gather(a=down,topk_ids=topk_ids,topk_weights=weights,
             inv_perm=inverse,expert_map=expert_map,output=output)
