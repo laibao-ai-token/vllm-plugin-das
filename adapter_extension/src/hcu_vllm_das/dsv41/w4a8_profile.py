@@ -83,6 +83,27 @@ def contiguous_workspace_bytes(num_tokens, topk, local_experts, intermediate, hi
 class W4A8ProfilePCPManager(PCPManager):
     profile_target = False
     profile_batch = None
+    adjacent_prefill_pairs = False
+
+    def _iter_rank_chunks(self, rank, num_scheduled_tokens, is_prefilling):
+        if not self.adjacent_prefill_pairs:
+            yield from super()._iter_rank_chunks(rank, num_scheduled_tokens, is_prefilling)
+            return
+        replicated = self.replicated_requests(num_scheduled_tokens, is_prefilling)
+        emitted = set()
+        for req, offset, count in super()._iter_rank_chunks(
+                rank, num_scheduled_tokens, is_prefilling):
+            if not bool(is_prefilling[req]) or bool(replicated[req]):
+                yield req, offset, count
+            elif req not in emitted:
+                emitted.add(req)
+                tokens = int(num_scheduled_tokens[req])
+                # Keep two nonempty segment views per rank under the native
+                # long-prefill gate, but place the two intervals next to each other.
+                for chunk in (2 * rank, 2 * rank + 1):
+                    start = tokens * chunk // (2 * self.pcp_world_size)
+                    end = tokens * (chunk + 1) // (2 * self.pcp_world_size)
+                    yield req, start, end - start
 
     def prepare_inputs_for_capture_or_profile(self, input_batch):
         batch = super().prepare_inputs_for_capture_or_profile(input_batch)
@@ -129,6 +150,16 @@ class W4A8PcpProfileRunner(GPUModelRunner):
 
     def execute_model(self, scheduler_output, *args, **kwargs):
         manager = self.pcp_manager
+        config = self.vllm_config
+        adjacent = (config.additional_config or {}).get("hcu_dsv41_pcp_adjacent_prefill_pairs", False)
+        if type(adjacent) is not bool:
+            raise ValueError("hcu_dsv41_pcp_adjacent_prefill_pairs must be boolean")
+        if manager is not None:
+            manager.adjacent_prefill_pairs = (
+                adjacent and manager.pcp_world_size == 4
+                and not config.parallel_config.use_ubatching
+                and not config.cache_config.enable_prefix_caching
+                and config.kv_transfer_config is None)
         profile_target = (kwargs.get("is_profile") and kwargs.get("dummy_run")
                 and kwargs.get("skip_attn_for_dummy_run")
                 and isinstance(manager, W4A8ProfilePCPManager))
@@ -140,7 +171,18 @@ class W4A8PcpProfileRunner(GPUModelRunner):
                 replay_copies = manager.pcp_world_size
         if not profile_target:
             with fixed_ht_batch_capacity(capacity, replay_layers, replay_copies):
-                return super().execute_model(scheduler_output, *args, **kwargs)
+                result = super().execute_model(scheduler_output, *args, **kwargs)
+            if (manager is not None and manager.adjacent_prefill_pairs
+                    and not kwargs.get("dummy_run") and not kwargs.get("is_profile")
+                    and scheduler_output.total_num_scheduled_tokens >= 4096
+                    and manager._local_batch is not None and manager._local_batch.has_prefill
+                    and not getattr(self, "_adjacent_prefill_logged", False)):
+                local = manager._local_batch
+                starts = tuple(int(x) for x in local.num_computed_prefill_tokens_np[:local.num_reqs])
+                logger.info("PCP adjacent pairs: global_requests=%d local_segments=%d starts=%s",
+                            len(scheduler_output.num_scheduled_tokens), local.num_reqs, starts)
+                self._adjacent_prefill_logged = True
+            return result
         manager.profile_target = True
         try:
             with fixed_ht_batch_capacity(capacity, replay_layers, replay_copies):
