@@ -120,16 +120,10 @@ class HcuV41PcpEngram(native.Engram):
                 or hash_ids.shape[1] != table.n_hash_cols):
             raise ValueError('HCU PCP Engram requires int32 [local tokens, hash heads]')
         count = hash_ids.shape[0]
-        # CPU metadata buffers remain ordinary tensors for collective workers.
-        with torch.inference_mode(False):
-            local_count = torch.tensor([count], dtype=torch.int64, device='cpu')
-            gathered_counts = [torch.empty_like(local_count, device='cpu')
-                               for _ in range(group.world_size)]
-            torch.distributed.all_gather(gathered_counts, local_count, group=group.cpu_group)
-        counts = [int(value.item()) for value in gathered_counts]
-        if len(counts) != group.world_size or any(value < 0 for value in counts):
+        counts = group.all_gather(torch.tensor([count], dtype=torch.int64, device=hash_ids.device), dim=0)
+        if counts.numel() != group.world_size or bool((counts < 0).any().item()):
             raise RuntimeError('HCU PCP Engram count collective has incompatible membership')
-        slot = max(counts)
+        slot = int(counts.max().item())
         if slot * group.world_size > self.staged_rows.shape[0]:
             raise ValueError('HCU PCP Engram hash rows exceed persistent staging capacity')
         if slot:
