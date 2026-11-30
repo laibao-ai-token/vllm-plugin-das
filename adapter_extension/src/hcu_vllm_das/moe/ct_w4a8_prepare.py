@@ -75,10 +75,6 @@ class HcuCTHTPrepareAndFinalize(DeepEPHTPrepareAndFinalize):
         self.fixed_receive_tokens = fixed_receive_tokens
         self.fixed_sender_int8 = fixed_sender_int8
 
-    def supports_async(self) -> bool:
-        # PCP4 fixed HT uses Core's external shared-expert schedule.
-        return self.fixed_receive_tokens is None or self.num_dispatchers() != 4
-
     def prepare_async(self, a1, topk_weights, topk_ids, num_experts, expert_map,
                       apply_router_weight_on_input, quant_config, defer_input_quant=False):
         _check_quant(quant_config)
