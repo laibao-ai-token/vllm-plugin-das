@@ -214,8 +214,78 @@ def build_locality_fair_replica_order(
     return result.to(device=logical_to_physical_map.device)
 
 
+def build_load_fair_replica_order(
+    logical_to_physical_map: torch.Tensor,
+    *,
+    ep_rank: int,
+    ep_size: int,
+    num_nodes: int,
+    num_physical_experts: int,
+) -> torch.Tensor:
+    """Balance layer-wide primary loads without crossing a locality tier.
+
+    Replica multiplicity is only a calibrated heat proxy. All source ranks
+    simulate the same assignments, retaining V41's one-primary routing and
+    every logical expert's loaded replica set.
+    """
+    result = _validated_replica_map(
+        logical_to_physical_map, ep_rank=ep_rank, ep_size=ep_size,
+        num_nodes=num_nodes, num_physical_experts=num_physical_experts,
+    )
+    experts_per_rank = num_physical_experts // ep_size
+    ranks_per_node = ep_size // num_nodes
+    for layer_id, layer in enumerate(result):
+        rows = [[int(x) for x in row.tolist() if int(x) >= 0] for row in layer]
+        rank_load = [0] * ep_size
+        slot_load = [0] * num_physical_experts
+        # Singleton placements cannot move. Account for all source ranks first.
+        for candidates in rows:
+            if len(candidates) == 1:
+                physical = candidates[0]
+                rank_load[physical // experts_per_rank] += ep_size
+                slot_load[physical] += ep_size
+        hot = sorted((i for i, row in enumerate(rows) if len(row) > 1),
+                     key=lambda i: (-len(rows[i]), i))
+        for logical in hot:
+            candidates = rows[logical]
+            weight = len(candidates)
+            rng = random.Random(42 + layer_id * 1_000_003 + logical * 9_176)
+            source_ranks = list(range(ep_size))
+            rng.shuffle(source_ranks)
+            local = [[p for p in candidates if p // experts_per_rank == rank]
+                     for rank in range(ep_size)]
+            # Reserve unavoidable same-GPU choices before assigning remote work.
+            source_ranks.sort(key=lambda rank: not bool(local[rank]))
+            chosen = None
+            for source in source_ranks:
+                eligible = local[source]
+                if not eligible:
+                    eligible = [p for p in candidates
+                                if p // experts_per_rank // ranks_per_node
+                                == source // ranks_per_node] or candidates
+                eligible = eligible.copy()
+                rng.shuffle(eligible)
+                physical = min(eligible, key=lambda p: (
+                    rank_load[p // experts_per_rank], slot_load[p]))
+                rank_load[physical // experts_per_rank] += weight
+                slot_load[physical] += weight
+                if source == ep_rank:
+                    chosen = physical
+            assert chosen is not None
+            primary = candidates.index(chosen)
+            ordered = candidates[primary:] + candidates[:primary]
+            layer[logical].fill_(-1)
+            layer[logical, :len(ordered)] = torch.tensor(ordered, dtype=layer.dtype)
+    import hashlib
+
+    digest = hashlib.sha256(result[:, :, 0].numpy().tobytes()).hexdigest()
+    print(f"HCU static EPLB load_fair rank{ep_rank}: primary_sha256={digest}", flush=True)
+    return result.to(device=logical_to_physical_map.device)
+
+
 REPLICA_ORDER_BUILDERS = {
     "nearest": build_nearest_replica_order,
+    "load_fair": build_load_fair_replica_order,
     "locality_fair": build_locality_fair_replica_order,
 }
 
@@ -223,5 +293,6 @@ REPLICA_ORDER_BUILDERS = {
 __all__ = [
     "REPLICA_ORDER_BUILDERS",
     "build_locality_fair_replica_order",
+    "build_load_fair_replica_order",
     "build_nearest_replica_order",
 ]
