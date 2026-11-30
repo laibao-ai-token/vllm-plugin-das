@@ -139,8 +139,11 @@ class W4A8PcpProfileRunner(GPUModelRunner):
             if manager is not None and not manager.shard_decode_requests:
                 replay_copies = manager.pcp_world_size
         if not profile_target:
+            skip_context = self._single_token_draft_context_unused(scheduler_output, kwargs)
             with fixed_ht_batch_capacity(capacity, replay_layers, replay_copies):
-                return super().execute_model(scheduler_output, *args, **kwargs)
+                result = super().execute_model(scheduler_output, *args, **kwargs)
+            self._single_token_draft_state = self.execute_model_state if skip_context else None
+            return result
         manager.profile_target = True
         try:
             with fixed_ht_batch_capacity(capacity, replay_layers, replay_copies):
@@ -170,6 +173,65 @@ class W4A8PcpProfileRunner(GPUModelRunner):
         finally:
             manager.profile_target = False
             manager.profile_batch = None
+
+    def _single_token_draft_context_unused(self, scheduler_output, execute_options):
+        config = self.vllm_config
+        extra = config.additional_config or {}
+        enabled = extra.get("hcu_dsv41_skip_single_token_draft_context", False)
+        if type(enabled) is not bool:
+            raise ValueError("hcu_dsv41_skip_single_token_draft_context must be boolean")
+        if (not enabled or execute_options.get("dummy_run") or execute_options.get("is_profile")
+                or config.parallel_config.prefill_context_parallel_size != 4
+                or config.parallel_config.use_ubatching
+                or config.cache_config.enable_prefix_caching
+                or config.kv_transfer_config is not None
+                or getattr(config.speculative_config, "method", None) != "dspark"):
+            return False
+        # Global scheduler IDs keep the decision identical on every PCP rank.
+        requests = getattr(self, "_single_token_draft_requests", set())
+        requests.difference_update(scheduler_output.finished_req_ids)
+        for request in scheduler_output.scheduled_new_reqs:
+            if getattr(request.sampling_params, "max_tokens", None) == 1:
+                requests.add(request.req_id)
+            else:
+                requests.discard(request.req_id)
+        self._single_token_draft_requests = requests
+        return (bool(scheduler_output.num_scheduled_tokens) and scheduler_output.skip_drafts
+                and all(req_id in requests for req_id in scheduler_output.num_scheduled_tokens))
+
+    def sample_tokens(self, *args, **kwargs):
+        state = getattr(self, "_single_token_draft_state", None)
+        self._single_token_draft_state = None
+        if state is None or state is not self.execute_model_state:
+            return super().sample_tokens(*args, **kwargs)
+        from vllm.v1.worker.gpu.spec_decode.dflash.speculator import DFlashSpeculator
+        from vllm.v1.worker.gpu.spec_decode.dspark.speculator import DSparkSpeculator
+
+        speculator = self.speculator
+        original = getattr(speculator, "propose", None)
+        if (not isinstance(speculator, DSparkSpeculator)
+                or getattr(original, "__func__", None) is not DFlashSpeculator.propose):
+            raise RuntimeError("Single-token context bypass requires the native DSpark proposal")
+        had_override = "propose" in vars(speculator)
+
+        def propose_without_context(input_batch, *proposal_args, **proposal_options):
+            if (proposal_options.get("num_speculative_tokens") != 0
+                    or proposal_options.get("dummy_run") or proposal_options.get("is_profile")):
+                return original(input_batch, *proposal_args, **proposal_options)
+            # No future decode or cache consumer can use these request-local K/V rows.
+            logger.info_once("DSpark context KV bypass active for max_tokens=1 requests")
+            return speculator.draft_tokens[:input_batch.num_reqs]
+
+        # Scope the instance callback to this matching execution state. Core's
+        # sampler, verification observer and output handling still run in full.
+        speculator.propose = propose_without_context
+        try:
+            return super().sample_tokens(*args, **kwargs)
+        finally:
+            if had_override:
+                speculator.propose = original
+            else:
+                del speculator.propose
 
     def _fixed_ht_capacity(self, scheduler_output, profile_target, execute_options):
         config = getattr(self, "vllm_config", None)
