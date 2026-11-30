@@ -70,10 +70,19 @@ def _check_ht_quantized(q, scale, shape, device):
 class HcuCTHTPrepareAndFinalize(DeepEPHTPrepareAndFinalize):
     """DeepEP HT with per-token INT8 quantization and native combine."""
 
-    def __init__(self, *args, fixed_receive_tokens=None, fixed_sender_int8=False, **kwargs):
+    def __init__(self, *args, fixed_receive_tokens=None, fixed_sender_int8=False,
+                 external_shared_schedule=False, **kwargs):
         super().__init__(*args, **kwargs)
         self.fixed_receive_tokens = fixed_receive_tokens
         self.fixed_sender_int8 = fixed_sender_int8
+        self.external_shared_schedule = external_shared_schedule
+        if external_shared_schedule:
+            from vllm.logger import init_logger
+            init_logger("vllm.hcu_vllm_das.moe.ct_w4a8_prepare").info_once(
+                "Fixed HT shared experts use Core auxiliary-stream scheduling")
+
+    def supports_async(self) -> bool:
+        return super().supports_async() and not self.external_shared_schedule
 
     def prepare_async(self, a1, topk_weights, topk_ids, num_experts, expert_map,
                       apply_router_weight_on_input, quant_config, defer_input_quant=False):

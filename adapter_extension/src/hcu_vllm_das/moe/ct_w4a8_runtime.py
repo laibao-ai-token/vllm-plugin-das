@@ -192,10 +192,16 @@ def make_prepare(moe,descriptor,routing_tables,config=None):
         if needs_isolated_ht_buffer(config):
             from vllm.model_executor.layers.fused_moe.all2all_utils import get_ep_all2all_manager
             buffer = _isolated_draft_ht_buffer(get_ep_all2all_manager(), moe.hidden_dim)
+        extra = (config.additional_config or {}) if config is not None else {}
+        shared_aux = extra.get("hcu_dsv41_prefill_shared_aux", False)
+        if type(shared_aux) is not bool:
+            raise ValueError("hcu_dsv41_prefill_shared_aux must be boolean")
         prepare = HcuCTHTPrepareAndFinalize(
             buffer, native.num_dispatchers(), native.dp_size,
             native.rank_expert_offset, fixed_receive_tokens=capacity,
             fixed_sender_int8=_fixed_sender_int8(config, capacity, buffer),
+            external_shared_schedule=(shared_aux and capacity is not None
+                                      and native.num_dispatchers() == 4),
         )
         from hcu_vllm_das.hy4_ht_int8 import select_prepare
         return select_prepare(prepare, config, moe)
