@@ -83,6 +83,26 @@ def contiguous_workspace_bytes(num_tokens, topk, local_experts, intermediate, hi
 class W4A8ProfilePCPManager(PCPManager):
     profile_target = False
     profile_batch = None
+    contiguous_prefill_chunks = False
+
+    def _iter_rank_chunks(self, rank, num_scheduled_tokens, is_prefilling):
+        if not self.contiguous_prefill_chunks:
+            yield from super()._iter_rank_chunks(rank, num_scheduled_tokens, is_prefilling)
+            return
+        replicated = self.replicated_requests(num_scheduled_tokens, is_prefilling)
+        emitted = set()
+        for req, offset, count in super()._iter_rank_chunks(
+                rank, num_scheduled_tokens, is_prefilling):
+            if not bool(is_prefilling[req]) or bool(replicated[req]):
+                yield req, offset, count
+            elif req not in emitted:
+                emitted.add(req)
+                tokens = int(num_scheduled_tokens[req])
+                # Floor boundaries cover every row once and keep all four ranks
+                # nonempty for any prefill admitted by the native sharding gate.
+                start = tokens * rank // self.pcp_world_size
+                end = tokens * (rank + 1) // self.pcp_world_size
+                yield req, start, end - start
 
     def prepare_inputs_for_capture_or_profile(self, input_batch):
         batch = super().prepare_inputs_for_capture_or_profile(input_batch)
@@ -129,6 +149,17 @@ class W4A8PcpProfileRunner(GPUModelRunner):
 
     def execute_model(self, scheduler_output, *args, **kwargs):
         manager = self.pcp_manager
+        config = self.vllm_config
+        contiguous = (config.additional_config or {}).get(
+            "hcu_dsv41_pcp_contiguous_prefill", False)
+        if type(contiguous) is not bool:
+            raise ValueError("hcu_dsv41_pcp_contiguous_prefill must be boolean")
+        if manager is not None:
+            manager.contiguous_prefill_chunks = (
+                contiguous and manager.pcp_world_size == 4
+                and not config.parallel_config.use_ubatching
+                and not config.cache_config.enable_prefix_caching
+                and config.kv_transfer_config is None)
         profile_target = (kwargs.get("is_profile") and kwargs.get("dummy_run")
                 and kwargs.get("skip_attn_for_dummy_run")
                 and isinstance(manager, W4A8ProfilePCPManager))
@@ -140,7 +171,13 @@ class W4A8PcpProfileRunner(GPUModelRunner):
                 replay_copies = manager.pcp_world_size
         if not profile_target:
             with fixed_ht_batch_capacity(capacity, replay_layers, replay_copies):
-                return super().execute_model(scheduler_output, *args, **kwargs)
+                result = super().execute_model(scheduler_output, *args, **kwargs)
+            if (manager is not None and manager.contiguous_prefill_chunks
+                    and not kwargs.get("dummy_run") and not kwargs.get("is_profile")
+                    and manager._local_batch is not None and manager._local_batch.has_prefill):
+                logger.info_once("PCP contiguous prefills: global_requests=%d local_segments=%d",
+                    len(scheduler_output.num_scheduled_tokens), manager._local_batch.num_reqs)
+            return result
         manager.profile_target = True
         try:
             with fixed_ht_batch_capacity(capacity, replay_layers, replay_copies):
