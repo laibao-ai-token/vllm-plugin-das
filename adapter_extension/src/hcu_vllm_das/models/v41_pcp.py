@@ -359,9 +359,16 @@ def _fp4_attention(cfg):
             from ..dsa_cache_layer_split import apply_kv_source_write_suppression
             from ..fp4_indexer import Fp4LayerSplitPcpAttention
             apply_kv_source_write_suppression()
-            return Fp4LayerSplitPcpAttention
-        return Fp4PcpAttention
-    return Fp4Attention
+            selected = Fp4LayerSplitPcpAttention
+        else:
+            selected = Fp4PcpAttention
+    else:
+        selected = Fp4Attention
+    if "hcu_dsv41_pcp_swa_gather_overlap" in (cfg.additional_config or {}):
+        from ..dsv41.pcp_swa_overlap import attention_class as overlap_attention
+
+        return overlap_attention(selected, cfg)
+    return selected
 
 
 _FP4_DECODER_INIT = _constructor(_DECODER_NATIVE, _REVIEWED[0],
