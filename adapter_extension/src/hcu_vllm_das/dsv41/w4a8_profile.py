@@ -189,7 +189,8 @@ class W4A8PcpProfileRunner(GPUModelRunner):
         # Use fixed dispatch for prefill-sized batches. For small batches,
         # the fixed expert workspace and launches on otherwise empty ranks
         # dominate; keep Core's dynamic receive and empty-rank fast path.
-        if tokens < manager.pcp_world_size * HcuCTContiguousExperts.ALIGNMENT:
+        # Keep admission independent of the expert-row layout alignment.
+        if tokens < manager.pcp_world_size * 256:
             return None
         return routed_token_bound(tokens, requests, self.decode_query_len,
                                   manager.pcp_world_size, manager.shard_decode_requests)

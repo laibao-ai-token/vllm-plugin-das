@@ -224,12 +224,13 @@ def deepgemm_moe_permute(*,aq,aq_scale,topk_ids,local_num_experts,expert_map,exp
         from .ct_w4a8_fixed_int8_scatter import scatter_fixed_int8
 
         scatter_fixed_int8(aq, token_scale, topk_ids, counts, starts,
-                           aq_out, scale, indices, inverse)
+                           aq_out, scale, indices, inverse,
+                           alignment=HcuCTContiguousExperts.ALIGNMENT)
     else:
         ep_scatter(recv_x=aq, recv_x_scale=token_scale, recv_topk=topk_ids,
             num_recv_tokens_per_expert=counts, expert_start_loc=starts, expert_map=expert_map,
             output_tensor=aq_out, output_tensor_scale=scale, m_indices=indices,
-            output_index=inverse, align_m=256, block_size=block_size,
+            output_index=inverse, align_m=HcuCTContiguousExperts.ALIGNMENT, block_size=block_size,
             pack_ue8m0=False, use_psum_layout=False)
     return aq_out, scale, indices, inverse, None
 
@@ -278,7 +279,7 @@ def _aligned_expert_row_count(counts, alignment):
 
 
 class HcuCTContiguousExperts(_Experts):
-    ALIGNMENT=256
+    ALIGNMENT=128
     def __init__(self,moe,quant,weights,ops):
         super().__init__(moe,quant);self.weights=weights;self.ops=ops
         self._gather = deepgemm_unpermute_and_reduce
