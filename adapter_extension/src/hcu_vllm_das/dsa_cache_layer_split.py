@@ -547,13 +547,9 @@ def broadcast_kv_source_cache(prefix: str, owner_rank: int, local_cache: torch.T
                  _live_union_key(prefill, metadata, prefix, num_blocks))
     cached_union = None if union_key is None else prefill.live_unions.get(union_key)
     if cached_union is not None:
-        group = prefill.group_by_prefix[prefix]
-        if (is_main and prefill.ready(prefix)
-                and prefill.live_received.get(group) is cached_union):
-            return local_cache
         _broadcast_pages(local_cache, pcp, owner_rank, cached_union[1], num_blocks,
                          byte_offset, byte_stride, page_bytes, wire_offset, capacity)
-        prefill.finish_transfer(prefix, cached_union)
+        prefill.finish_transfer(prefix)
         return local_cache
     bitmap = torch.empty(0, dtype=torch.uint8, device=local_cache.device)
     bitmap.set_(storage, bitmap_offset, (num_blocks,), (1,))
@@ -581,10 +577,9 @@ def broadcast_kv_source_cache(prefix: str, owner_rank: int, local_cache: torch.T
         _broadcast_pages(local_cache, pcp, owner_rank, device_ids[:pages], num_blocks,
                          byte_offset, byte_stride, page_bytes, wire_offset, capacity)
     if union_key is not None:
-        cached_union = (metadata, device_ids[:pages].clone())
-        prefill.live_unions[union_key] = cached_union
+        prefill.live_unions[union_key] = (metadata, device_ids[:pages].clone())
     if prefill is not None:
-        prefill.finish_transfer(prefix, cached_union)
+        prefill.finish_transfer(prefix)
     return local_cache
 
 
