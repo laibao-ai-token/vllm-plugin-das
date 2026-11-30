@@ -77,7 +77,12 @@ def select_attention(cfg):
     admitted = pcp_fork.selected_mode() != 'stock' and validate_config(cfg)
     if not admitted:
         return native._select_dsv4_attn_cls(cfg)
-    return attention_class(cfg, dspark=cfg.speculative_config is not None)
+    selected = attention_class(cfg, dspark=cfg.speculative_config is not None)
+    if "hcu_dsv41_pcp_swa_gather_overlap" in (cfg.additional_config or {}):
+        from ..dsv41.pcp_swa_overlap import attention_class as overlap_attention
+
+        return overlap_attention(selected, cfg)
+    return selected
 
 
 class HcuV41PcpMoE(native.DeepseekV4MoE):
