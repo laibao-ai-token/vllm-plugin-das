@@ -121,6 +121,7 @@ class PrefillPages:
     replay_layers: object | None = None
     # Keep metadata alive and own the IDs separately from the transport scratch.
     live_unions: dict = field(default_factory=dict)
+    live_received: dict = field(default_factory=dict)
 
     def ids(self, prefix, metadata):
         replay = None if self.replay_layers is None else self.replay_layers.replay_batch
@@ -133,17 +134,22 @@ class PrefillPages:
         group = self.group_by_prefix.get(prefix)
         return group is not None and self.received.get(group) == prefix
 
-    def finish_transfer(self, prefix):
+    def finish_transfer(self, prefix, live_union=None):
         group = self.group_by_prefix.get(prefix)
         if group is not None:
             # Remote main KV and index K can share the same receive area on
             # some ranks. All ranks must make the SAME collective decision.
             self.received[group] = prefix
+            if live_union is None:
+                self.live_received.pop(group, None)
+            else:
+                self.live_received[group] = live_union
 
     def source_written(self, prefix):
         group = self.group_by_prefix.get(prefix)
         if group is not None and self.received.get(group) == prefix:
             del self.received[group]
+            self.live_received.pop(group, None)
 
 
 _active = ContextVar('hcu_layer_split_prefill_pages', default=None)
