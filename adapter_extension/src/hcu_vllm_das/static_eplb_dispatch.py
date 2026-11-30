@@ -217,6 +217,7 @@ def build_locality_fair_replica_order(
 REPLICA_ORDER_BUILDERS = {
     "nearest": build_nearest_replica_order,
     "locality_fair": build_locality_fair_replica_order,
+    "replica_hash": build_locality_fair_replica_order,
 }
 
 

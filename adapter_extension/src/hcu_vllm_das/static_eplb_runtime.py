@@ -14,7 +14,7 @@ checkpoint weight is read, so this module instead
   it to, before quantization reads the loaded parameters;
 * publishes the routing tensors Core's router reads and disables load recording.
   HY4 retains all loaded replicas for Core's token hash; V41 keeps its existing
-  primary-only dispatch contract.
+  primary-only dispatch unless replica_hash explicitly selects all replicas.
 
 Scope is fail-closed: the owned PCP target model with expert parallel and a
 proposal-complete version-2 map. Anything else raises instead of silently
@@ -156,6 +156,11 @@ def validate_config(cfg) -> bool:
     # rather than at the first proposal, which would kill one rank mid-run.
     ep_size = p.prefill_context_parallel_size * p.tensor_parallel_size
     physical = cfg.model_config.hf_config.n_routed_experts + options.num_redundant_experts
+    if options.static_dispatch_policy == "replica_hash" and (
+            cfg.model_config.quantization != "hcu_dsv41_ct_w4a8"
+            or p.prefill_context_parallel_size != 4
+            or p.tensor_parallel_size != 1 or options.recording):
+        errors.append('replica_hash requires deployed V41 W4A8 PCP4/TP1 placement')
     if physical % ep_size:
         errors.append(
             f'num_redundant_experts={options.num_redundant_experts} gives '
@@ -556,11 +561,16 @@ def install_routing(model, cfg):
         num_nodes=get_node_count(),
         num_physical_experts=num_physical,
     )
-    # HY4 v0.25.1 keeps the placement's actual multiplicities: Core hashes token
-    # positions across those replicas, even when load recording is disabled.
-    # Publishing ones silently concentrates hot experts on column 0. Keep the
-    # already-qualified V41 primary-only contract scoped to that model.
-    replica_count = counts if is_hy4_static(cfg) else torch.ones_like(counts)
+    # Core hashes token positions across the published replica counts. Keep
+    # V41's primary-only routing unless this PCP4 deployment opts into hashing.
+    hash_replicas = options.static_dispatch_policy == "replica_hash"
+    replica_count = (counts if is_hy4_static(cfg) or hash_replicas
+                     else torch.ones_like(counts))
+    if hash_replicas:
+        from vllm.logger import init_logger
+        init_logger(__name__).info(
+            "Static EPLB replica hash active: rank=%d max_replicas=%d physical=%d",
+            group.rank(), max_replicas, num_physical)
     _publish(moe_model, cfg, logical_to_physical=ordered,
              replica_count=replica_count, num_physical=num_physical, record=False)
     setattr(moe_model, _INSTALLED_ATTR, True)
