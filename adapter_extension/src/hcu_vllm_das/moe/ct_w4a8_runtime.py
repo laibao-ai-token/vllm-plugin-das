@@ -192,18 +192,10 @@ def make_prepare(moe,descriptor,routing_tables,config=None):
         if needs_isolated_ht_buffer(config):
             from vllm.model_executor.layers.fused_moe.all2all_utils import get_ep_all2all_manager
             buffer = _isolated_draft_ht_buffer(get_ep_all2all_manager(), moe.hidden_dim)
-        extra = (config.additional_config or {}) if config is not None else {}
-        live_rows = extra.get("hcu_dsv41_fixed_ht_live_rows", False)
-        if type(live_rows) is not bool:
-            raise ValueError("hcu_dsv41_fixed_ht_live_rows must be boolean")
         prepare = HcuCTHTPrepareAndFinalize(
             buffer, native.num_dispatchers(), native.dp_size,
             native.rank_expert_offset, fixed_receive_tokens=capacity,
             fixed_sender_int8=_fixed_sender_int8(config, capacity, buffer),
-            use_live_rows=(live_rows and capacity is not None
-                           and native.num_dispatchers() == 4
-                           and config.parallel_config.prefill_context_parallel_size == 4
-                           and config.model_config.enforce_eager),
         )
         from hcu_vllm_das.hy4_ht_int8 import select_prepare
         return select_prepare(prepare, config, moe)
@@ -292,9 +284,8 @@ def _aligned_expert_row_count(counts, alignment):
 
 class HcuCTContiguousExperts(_Experts):
     ALIGNMENT=128
-    def __init__(self,moe,quant,weights,ops,*,sync_live_rows=False):
+    def __init__(self,moe,quant,weights,ops):
         super().__init__(moe,quant);self.weights=weights;self.ops=ops
-        self.sync_live_rows = sync_live_rows
         self._gather = deepgemm_unpermute_and_reduce
         self._clamp_accepts_device_count = _accepts_device_count(ops.clamp_quant)
         from .clamped_int8_admission import admitted
@@ -305,22 +296,7 @@ class HcuCTContiguousExperts(_Experts):
     def finalize_weight_and_reduce_impl(self): return TopKWeightAndReduceNoOP()
     def _aligned_rows(self, tokens, topk, local_experts, metadata):
         if isinstance(metadata, FixedHTExpertTokens):
-            bound = contiguous_aligned_rows(tokens, topk, local_experts)
-            if not self.sync_live_rows:
-                return bound
-            cached = getattr(metadata, "_hcu_live_aligned_rows", None)
-            if cached is None:
-                # Read once for both workspace sizing and GEMMs. Keep the
-                # startup profile's separate worst-case reservation unchanged.
-                live = int(_aligned_expert_row_count(
-                    metadata.expert_num_tokens, self.ALIGNMENT).item())
-                if not 0 <= live <= bound:
-                    raise RuntimeError("Fixed HT live rows exceed the allocated bound")
-                cached = (self.ALIGNMENT, live)
-                metadata._hcu_live_aligned_rows = cached
-            if cached[0] != self.ALIGNMENT or cached[1] > bound:
-                raise RuntimeError("Fixed HT live-row layout changed before execution")
-            return cached[1]
+            return contiguous_aligned_rows(tokens, topk, local_experts)
         return compute_aligned_M(
             M=tokens, num_topk=topk, local_num_experts=local_experts,
             alignment=self.ALIGNMENT, expert_tokens_meta=metadata,
@@ -335,9 +311,6 @@ class HcuCTContiguousExperts(_Experts):
         self._check(hidden_states,a1q_scale,activation)
         e,m,n,k,topk=self.moe_problem_size(hidden_states,w1,w2,topk_ids)
         aligned = self._aligned_rows(m, topk, e, expert_tokens_meta)
-        if aligned == 0:
-            output.zero_()
-            return
         if isinstance(expert_tokens_meta, FixedHTExpertTokens):
             # DeepEP returns local physical IDs after any EPLB remapping.
             expert_map = None
@@ -439,5 +412,4 @@ def make_experts(moe,quant,weights,ops,prepare):
     if prepare.activation_format==mk.FusedMoEActivationFormat.BatchedExperts:
         from hcu_vllm_das.hy4_ll_experts import make_ll_experts
         return make_ll_experts(moe,quant,weights,ops,prepare)
-    return HcuCTContiguousExperts(moe,quant,weights,ops,
-        sync_live_rows=getattr(prepare, "use_live_rows", False))
+    return HcuCTContiguousExperts(moe,quant,weights,ops)
