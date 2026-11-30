@@ -100,11 +100,7 @@ def _fixed_sender_int8(config, capacity, buffer):
     from ..dsv41.profile_worker import HT_SENDER_INT8_KEY
 
     extra = getattr(config, "additional_config", None) or {}
-    parallel = getattr(config, "parallel_config", None)
-    default = (capacity is not None
-               and getattr(parallel, "prefill_context_parallel_size", None) == 4
-               and bool(extra.get("hcu_static_eplb")))
-    enabled = extra.get(HT_SENDER_INT8_KEY, default)
+    enabled = extra.get(HT_SENDER_INT8_KEY, False)
     if type(enabled) is not bool:
         raise ValueError(f"{HT_SENDER_INT8_KEY} must be a boolean")
     if enabled:
