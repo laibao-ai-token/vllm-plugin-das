@@ -269,9 +269,13 @@ def bind_wo_a(layers, quant_config=None):
             # Qualify the owned instance before compilation/capture. Other
             # devices and unsupported metadata retain the original INT8 path.
             attn._wo_a_grouped_int8 = None
-            weight = attn.wo_a.weight
-            if weight.device.type == "cuda" and torch.version.hip is not None:
-                arch = torch.cuda.get_device_properties(weight.device).gcnArchName.split(":")[0]
+            device = attn.wo_a.weight.device
+            # IPC builds a meta skeleton after selecting the worker device.
+            # Both WO-A providers must make the same choice as the daemon.
+            if device.type == "meta" and torch.accelerator.is_available():
+                device = torch.device("cuda", torch.accelerator.current_device_index())
+            if device.type == "cuda" and torch.version.hip is not None:
+                arch = torch.cuda.get_device_properties(device).gcnArchName.split(":")[0]
                 if arch == "gfx938":
                     # The paired kernel ships in a later adapter build than the
                     # declared hcu-adapter floor. Retain the existing channel
@@ -288,10 +292,12 @@ def bind_wo_a(layers, quant_config=None):
                         )
                     else:
                         attn._wo_a_grouped_int8 = kernel.grouped_int8_wo_a
-            if quant_config is not None and weight.device.type == "cuda":
+            if quant_config is not None and device.type == "cuda":
                 from .quantization.v41_int8_projections import try_bind_grouped_wo_a
 
-                if try_bind_grouped_wo_a(attn, quant_config, try_projection=try_projection):
+                if try_bind_grouped_wo_a(
+                    attn, quant_config, device=device, try_projection=try_projection
+                ):
                     if attn._wo_a_grouped_int8 is not None:
                         attn._wo_a_checkpoint_projection = attn._o_proj
                         attn._o_proj = MethodType(_project_checkpoint_wo_a, attn)

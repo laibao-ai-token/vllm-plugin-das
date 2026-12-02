@@ -43,6 +43,51 @@ def hipc_channel_scale(scale: torch.Tensor) -> torch.Tensor:
 class PackedCTWeights(PackedCTParameters):
     """Own raw CT parameters and a single transition to checked HIPC storage."""
 
+    def adopt_pre_processed(self, ops, n32_view=None):
+        """Adopt already-converted HIPC storage mapped from the weight cache.
+
+        The daemon ran ``pack`` and exported the packed tensors, so the mapped
+        parameters are final: converting them again would apply the nibble
+        reorder and XOR a second time. This rebuilds only the Python-side
+        representation (scale domain, N32 view) and marks it ready.
+        """
+        if self.state == "ready":
+            return
+        if self.state != "loaded":
+            raise RuntimeError("CT W4A8 packing failed or is incomplete; restart worker")
+        if n32_view is None and ops is not None:
+            n32_view = getattr(ops, "view_n32", None)
+        if n32_view is None and getattr(self, "_backend", None) == "deepep_low_latency":
+            raise ValueError("CT W4A8 requires the HIPC N32 view provider")
+        e, h, i = self.shape
+        names = ("w13_weight_packed", "w2_weight_packed")
+        device = self.layer.w13_weight_packed.device
+        # The exported storage is the converted byte representation: viewing the
+        # INT32 checkpoint parameter (E, 2I, H//8) as uint8 quadruples the last
+        # dimension, so the exported INT8 parameter is (E, 2I, H//2).
+        for name, shape in zip(names, ((e, 2*i, h//2), (e, h, i//2))):
+            value = getattr(self.layer, name)
+            if value.dtype != torch.int8 or tuple(value.shape) != shape or not value.is_contiguous() or value.device != device:
+                raise ValueError(f"CT W4A8 invalid pre-processed parameter {name}")
+        scales = (self.layer.w13_weight_scale, self.layer.w2_weight_scale)
+        for value, shape in zip(scales, ((e, 2*i, 1), (e, h, 1))):
+            if value.dtype != torch.float32 or tuple(value.shape) != shape or value.device != device or not value.is_contiguous():
+                raise ValueError("CT W4A8 invalid pre-processed channel scale shape/dtype/device")
+        self.scales = tuple(hipc_channel_scale(s) for s in scales)
+        views = []
+        for name in names:
+            packed = getattr(self.layer, name)
+            view = packed if n32_view is None else n32_view(packed)
+            expected = (packed.shape[0], packed.shape[2]//32, packed.shape[1]//32, 4, 32, 8)
+            if view.dtype != torch.int8 or view.data_ptr() != packed.data_ptr() or view.untyped_storage().data_ptr() != packed.untyped_storage().data_ptr():
+                raise RuntimeError("HIPC N32 view must alias packed weight storage")
+            if n32_view is not None and tuple(view.shape) != expected:
+                raise RuntimeError("HIPC N32 view shape differs from the packed matrix")
+            views.append(view)
+        self.weights = tuple(views)
+        self._signature_ready = self.signature()
+        self.state = "ready"
+
     def pack(self, pack_weight, n32_view=None):
         if self.state == "ready":
             if self.signature() != self._signature_ready:

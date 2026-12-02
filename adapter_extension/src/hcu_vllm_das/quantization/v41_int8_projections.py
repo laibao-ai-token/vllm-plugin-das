@@ -12,6 +12,10 @@ from ..dsa_prefill_pages import active_prefill_pages
 
 
 class _GroupedInt8Method(CompressedTensorsLinearMethod):
+    # Weight cache IPC: this method's finalize only validates the checkpoint
+    # order it already reads, so pre-processed weights need no transform.
+    supports_pre_processed_weights = True
+
     def process_weights_after_loading(self, layer):
         # Grouped GEMM reads the original [group * rank, width] checkpoint order.
         if (layer.weight.dtype != torch.int8 or not layer.weight.is_contiguous()
@@ -39,10 +43,11 @@ def _int8_o_proj(self, attn_out, positions):
     return self._wo_b_after_wo_a(z.flatten(1))
 
 
-def try_bind_grouped_wo_a(attn, quant_config, *, try_projection=None):
+def try_bind_grouped_wo_a(attn, quant_config, *, device, try_projection=None):
     kernel = optional_adapter_module('hcu_adapter.kernels.dsv41_grouped_int8_triton')
-    if (kernel is None or not hasattr(kernel, 'grouped_projection')
-            or not kernel.supports_grouped_projection(attn.wo_a.weight.device)):
+    if kernel is None or not hasattr(kernel, 'grouped_projection'):
+        return False
+    if not kernel.supports_grouped_projection(device):
         return False
     # The grouped kernel consumes checkpoint order. Install its load method
     # together with its forward so the upstream CT transpose cannot intervene.

@@ -173,18 +173,24 @@ def test_checkpoint_decode_graph_does_not_read_eager_prefill_state(
         pages.reset(token)
 
 
+@pytest.mark.parametrize('storage_device', ['cuda:3', 'meta'])
 @pytest.mark.parametrize('upstream_binds', [True, False])
-def test_binding_preserves_loader_and_rebinding_is_not_recursive(monkeypatch, routing, upstream_binds):
+def test_binding_preserves_loader_and_rebinding_is_not_recursive(
+        monkeypatch, routing, upstream_binds, storage_device):
     attention = type('Attention', (), {})
     module(monkeypatch, 'vllm.models.deepseek_v41.amd.rocm',
            DeepseekV41ROCMAiterMLAAttention=attention)
-    monkeypatch.setattr(torch.cuda, 'get_device_properties', lambda _: NS(gcnArchName='gfx938'))
+    worker_device = torch.device('cuda:3')
+    get_properties = Mock(return_value=NS(gcnArchName='gfx938'))
+    monkeypatch.setattr(torch.cuda, 'get_device_properties', get_properties)
+    monkeypatch.setattr(torch.accelerator, 'is_available', lambda: True)
+    monkeypatch.setattr(torch.accelerator, 'current_device_index', lambda: 3)
     monkeypatch.setattr(torch.version, 'hip', 'test')
     grouped = Mock()
     monkeypatch.setattr(routing.kernel, 'grouped_int8_wo_a', grouped)
     loader = object()
 
-    def upstream_bind(owner, config, *, try_projection=None):
+    def upstream_bind(owner, config, *, device, try_projection=None):
         if upstream_binds:
             owner.wo_a.quant_method = loader
             owner._o_proj = Mock()
@@ -194,7 +200,7 @@ def test_binding_preserves_loader_and_rebinding_is_not_recursive(monkeypatch, ro
     module(monkeypatch, 'hcu_vllm_das.quantization.v41_int8_projections',
            try_bind_grouped_wo_a=binder)
     owner = attention()
-    owner.wo_a = NS(scheme='int8', weight=NS(is_cuda=True, device=torch.device('cuda:0')))
+    owner.wo_a = NS(scheme='int8', weight=NS(device=torch.device(storage_device)))
     layer, config = NS(attn=owner), object()
     for _ in range(2):
         routing.code.bind_wo_a([layer], config)
@@ -205,8 +211,10 @@ def test_binding_preserves_loader_and_rebinding_is_not_recursive(monkeypatch, ro
             assert isinstance(owner._wo_a_checkpoint_projection, Mock)
         else:
             assert owner._o_proj.__func__ is routing.code._project_wo_a
+    assert [call.args for call in get_properties.call_args_list] == [(worker_device,)] * 2
     assert binder.call_count == 2
-    assert all(call.args == (owner, config) and call.kwargs == {'try_projection': None}
+    assert all(call.args == (owner, config)
+               and call.kwargs == {'device': worker_device, 'try_projection': None}
                for call in binder.call_args_list)
 
 
@@ -226,7 +234,7 @@ def test_missing_paired_kernel_retains_the_existing_int8_projection(
     monkeypatch.setitem(sys.modules, 'hcu_adapter.kernels.grouped_int8_wo_a_triton', None)
     loader = object()
 
-    def upstream_bind(owner, config, *, try_projection=None):
+    def upstream_bind(owner, config, *, device, try_projection=None):
         if upstream_binds:
             owner.wo_a.quant_method = loader
             owner._o_proj = Mock()

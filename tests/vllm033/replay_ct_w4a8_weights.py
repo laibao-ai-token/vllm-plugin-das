@@ -163,6 +163,50 @@ def invalid_view():
     assert owner.state == 'failed'
 
 
+def adopt_pre_processed_storage():
+    """Weight-cache IPC: adopt exported HIPC storage without converting again."""
+    obj, owner, logical = fixture()
+    # Simulate what the daemon exported: the parameters already hold the
+    # converted HIPC bytes (INT8), and the scales are still the raw /1 values.
+    def convert(t):
+        return required().convert_ct_int4_to_hipc_bytes_(t)
+
+    for name in ('w13_weight_packed', 'w2_weight_packed'):
+        raw = getattr(obj, name)
+        setattr(obj, name, torch.nn.Parameter(convert(raw), requires_grad=False))
+    pointers = (obj.w13_weight_packed.data_ptr(), obj.w2_weight_packed.data_ptr())
+    scales = (obj.w13_weight_scale.clone(), obj.w2_weight_scale.clone())
+
+    def view(t):
+        return t.view(t.shape[0], t.shape[2] // 32, t.shape[1] // 32, 4, 32, 8)
+
+    owner.adopt_pre_processed(None, view)
+    assert owner.state == 'ready'
+    # Adopting must not touch the mapped storage at all.
+    assert pointers == (obj.w13_weight_packed.data_ptr(), obj.w2_weight_packed.data_ptr())
+    assert obj.w13_weight_packed.dtype == obj.w2_weight_packed.dtype == torch.int8
+    # Byte-identical to a single conversion of the checkpoint order.
+    for e in range(E):
+        assert torch.equal(obj.w13_weight_packed[e, :I], hipc_reference(logical[e, 'w1'][0]))
+        assert torch.equal(obj.w13_weight_packed[e, I:], hipc_reference(logical[e, 'w3'][0]))
+        assert torch.equal(obj.w2_weight_packed[e], hipc_reference(logical[e, 'w2'][0]))
+    assert torch.equal(owner.scales[0], scales[0] / 16) and torch.equal(owner.scales[1], scales[1] / 16)
+    assert torch.equal(obj.w13_weight_scale, scales[0]) and torch.equal(obj.w2_weight_scale, scales[1])
+    for tensor, raw in zip(owner.weights, (obj.w13_weight_packed, obj.w2_weight_packed)):
+        assert tensor.data_ptr() == raw.data_ptr() and tensor.ndim == 6
+    # Idempotent, and a second adoption cannot re-convert the bytes.
+    owner.adopt_pre_processed(None, view)
+    for e in range(E):
+        assert torch.equal(obj.w2_weight_packed[e], hipc_reference(logical[e, 'w2'][0]))
+
+
+def adopt_rejects_raw_int32():
+    """Pre-processed adoption refuses un-converted INT32 checkpoint storage."""
+    obj, owner, _ = fixture()
+    rejects(lambda: owner.adopt_pre_processed(None, None))
+    assert owner.state == 'loaded'
+
+
 def main():
     parser = argparse.ArgumentParser(); parser.add_argument('output', type=Path)
     args = parser.parse_args()
@@ -173,6 +217,8 @@ def main():
     case('pack_ownership_scales_idempotence_reload_guard', pack_and_ownership)
     case('n32_storage_alias_and_layout', n32)
     case('packer_clone_failure_is_sticky', failed_pack)
+    case('adopt_pre_processed_hipc_storage_without_reconversion', adopt_pre_processed_storage)
+    case('adopt_pre_processed_rejects_raw_int32', adopt_rejects_raw_int32)
     case('invalid_n32_view_failure_is_sticky', invalid_view)
     case('invalid_packed_dtype', lambda: rejects(lambda: required().convert_ct_int4_to_hipc_bytes_(torch.zeros(1,2,8,dtype=torch.int8))))
     case('invalid_packed_rank', lambda: rejects(lambda: required().convert_ct_int4_to_hipc_bytes_(torch.zeros(2,8,dtype=torch.int32))))

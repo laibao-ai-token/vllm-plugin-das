@@ -9,6 +9,10 @@ from .ct_w4a8_weights import PackedCTWeights
 
 
 class HcuCTW4A8MoEMethod(FusedMoEMethodBase):
+    # Weight cache IPC: the daemon runs the destructive HIPC conversion and
+    # exports the packed tensors, so this process only rebuilds Python state.
+    supports_pre_processed_weights = True
+
     def __init__(self, weight, activation, moe, config):
         super().__init__(moe)
         from .ct_w4a8 import _schema
@@ -61,10 +65,28 @@ class HcuCTW4A8MoEMethod(FusedMoEMethodBase):
         from .ct_w4a8 import validate_topology
         from hcu_vllm_das.moe.ct_w4a8_runtime import make_prepare, make_experts
         import vllm.model_executor.layers.fused_moe.modular_kernel as mk
+        from vllm.model_executor.utils import is_weights_pre_processed
         if self._packed is None or self._failed: raise RuntimeError('CT W4A8 is uninitialized or failed; restart worker')
         validate_topology(self._config,self.moe)
         if self._backend!=self.moe.moe_parallel_config.all2all_backend or self._capacity!=self.moe.max_num_tokens:
             raise RuntimeError('CT W4A8 backend/capacity changed after construction')
+        if is_weights_pre_processed():
+            # The daemon already ran the destructive HIPC conversion (nibble
+            # reorder + XOR, /16 scale domain) and exported those tensors. Re-running
+            # pack would convert the packed bytes a second time, so mark the
+            # representation ready and rebuild only the Python-side kernel.
+            self._packed.adopt_pre_processed(
+                self._ops,
+                None if self._backend != 'deepep_low_latency' else self._ops.view_n32,
+            )
+            self.moe_quant_config=self.get_fused_moe_quant_config(layer)
+            descriptor=FusedMoEQuantConfig.make(torch.int8,per_act_token_quant=True,weight_dtype='int4')
+            prepare=make_prepare(self.moe,descriptor,layer._expert_routing_tables(),config=self._config)
+            experts=make_experts(self.moe,self.moe_quant_config,self._packed.weights,self._ops,prepare)
+            from hcu_vllm_das.hy4_expert_gather import configure
+            configure(experts, self._config, self.moe, prepare)
+            self.moe_kernel=mk.FusedMoEKernel(prepare,experts)
+            return
         if self._packed.state=='ready':
             self._packed.pack(self._ops.pack,self._ops.view_n32 if self._backend=='deepep_low_latency' else None)
             if self.moe_kernel is None: raise RuntimeError('CT W4A8 has packed weights but no ready kernel')

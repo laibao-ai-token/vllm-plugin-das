@@ -10,8 +10,11 @@ from hcu_vllm_das import w4a8_projections as routes
 from hcu_vllm_das.quantization import v41_int8_projections as grouped
 
 
+@pytest.mark.parametrize('storage_device', ['cuda', 'meta'])
 @pytest.mark.parametrize('requested, available', [(False, False), (True, False), (True, True)])
-def test_wo_a_preserves_grouped_loader_and_page_selection(monkeypatch, requested, available):
+def test_wo_a_preserves_grouped_loader_and_page_selection(
+    monkeypatch, requested, available, storage_device,
+):
     from vllm.models.deepseek_v41.amd import rocm
 
     class Attention:
@@ -31,7 +34,9 @@ def test_wo_a_preserves_grouped_loader_and_page_selection(monkeypatch, requested
     w = torch.empty((8, 4), dtype=torch.int8)
     s = torch.empty((8, 1), dtype=torch.float32)
     owner = Attention()
-    owner.wo_a = NS(weight=NS(device=torch.device('cuda')), weight_scale=s, scheme=object())
+    owner.wo_a = NS(weight=NS(device=torch.device(storage_device)), weight_scale=s, scheme=object())
+    monkeypatch.setattr(torch.accelerator, 'is_available', lambda: True)
+    monkeypatch.setattr(torch.accelerator, 'current_device_index', lambda: 3)
     owner.n_local_heads = owner.n_local_groups = 2
     owner.o_lora_rank = 4
     owner._wo_b_after_wo_a = lambda out: out
@@ -43,7 +48,8 @@ def test_wo_a_preserves_grouped_loader_and_page_selection(monkeypatch, requested
             return x.new_full((x.shape[0], 2, 4), value)
         return impl
 
-    kernel = NS(supports_grouped_projection=lambda device: True,
+    expected_device = torch.device('cuda', 3) if storage_device == 'meta' else torch.device('cuda')
+    kernel = NS(supports_grouped_projection=lambda device: device == expected_device,
                 try_grouped_projection=record('cached prefix', 1),
                 grouped_projection=record('grouped', 2))
     monkeypatch.setattr(grouped, 'optional_adapter_module', lambda _: kernel)
